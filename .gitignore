@@ -1,0 +1,8 @@
+# Allow only reviewed source files. Device branches extend this list.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/CONTRIBUTING.md
+!/assets/
+!/assets/banner.png
