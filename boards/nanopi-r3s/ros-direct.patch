@@ -1,0 +1,116 @@
+--- a/net/ipv4/nexthop.c
++++ b/net/ipv4/nexthop.c
+@@ -5,6 +5,8 @@
+  * Copyright (c) 2017-19 David Ahern <dsa@cumulusnetworks.com>
+  */
+ 
++#include <linux/inetdevice.h>
++#include <linux/moduleparam.h>
+ #include <linux/nexthop.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+@@ -2754,15 +2756,85 @@
+ 				extack);
+ }
+ 
++/* Opt in only on the RouterOS lab kernel. Attribute 12 is private here.
++ * Keep the original request intact for ACKs and normal notifications.
++ */
++static bool ros_direct;
++module_param(ros_direct, bool, 0444);
++
++static bool ros_direct_attrs(struct net *net, const struct nlmsghdr *nlh,
++			     struct nlattr **tb)
++{
++	const struct nhmsg *nhm;
++	struct nlattr *a, *id = NULL, *oif = NULL, *local = NULL;
++	struct net_device *dev;
++	struct in_device *in_dev;
++	struct in_ifaddr *ifa;
++	int rem;
++
++	if (!ros_direct || nlh->nlmsg_type != RTM_NEWNEXTHOP ||
++	    nlh->nlmsg_flags != (NLM_F_REQUEST | NLM_F_ACK |
++				 NLM_F_CREATE | NLM_F_REPLACE) ||
++	    nlmsg_len(nlh) != sizeof(*nhm) + 3 * nla_total_size(sizeof(u32)))
++		return false;
++	nhm = nlmsg_data(nlh);
++	if (nhm->nh_family != AF_INET || nhm->nh_protocol != RTPROT_STATIC ||
++	    nhm->nh_flags != 0x40 || nhm->resvd || nhm->nh_scope)
++		return false;
++
++	nlmsg_for_each_attr(a, nlh, sizeof(*nhm), rem) {
++		if (nla_len(a) != sizeof(u32))
++			return false;
++		switch (a->nla_type) {
++		case NHA_ID:
++			id = a;
++			break;
++		case NHA_OIF:
++			oif = a;
++			break;
++		case 12:
++			local = a;
++			break;
++		default:
++			return false;
++		}
++	}
++	if (rem || !id || !oif || !local || !nla_get_u32(id) ||
++	    !nla_get_be32(local))
++		return false;
++
++	ASSERT_RTNL();
++	dev = __dev_get_by_index(net, nla_get_u32(oif));
++	if (!dev || !(dev->flags & IFF_UP) ||
++	    (dev->flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
++		return false;
++	in_dev = __in_dev_get_rtnl(dev);
++	if (!in_dev)
++		return false;
++	in_dev_for_each_ifa_rtnl(ifa, in_dev) {
++		if (ifa->ifa_local != nla_get_be32(local))
++			continue;
++		memset(tb, 0, sizeof(*tb) * ARRAY_SIZE(rtm_nh_policy_new));
++		tb[NHA_ID] = id;
++		tb[NHA_OIF] = oif;
++		pr_info_ratelimited("ros_direct: id=%u oif=%d local=%pI4\n",
++				    nla_get_u32(id), dev->ifindex, &ifa->ifa_local);
++		return true;
++	}
++	return false;
++}
++
++
+ static int rtm_to_nh_config(struct net *net, struct sk_buff *skb,
+ 			    struct nlmsghdr *nlh, struct nh_config *cfg,
+ 			    struct netlink_ext_ack *extack)
+ {
+ 	struct nhmsg *nhm = nlmsg_data(nlh);
+ 	struct nlattr *tb[ARRAY_SIZE(rtm_nh_policy_new)];
++	bool direct = ros_direct_attrs(net, nlh, tb);
+ 	int err;
+ 
+-	err = nlmsg_parse(nlh, sizeof(*nhm), tb,
++	err = direct ? 0 : nlmsg_parse(nlh, sizeof(*nhm), tb,
+ 			  ARRAY_SIZE(rtm_nh_policy_new) - 1,
+ 			  rtm_nh_policy_new, extack);
+ 	if (err < 0)
+@@ -2773,7 +2845,7 @@
+ 		NL_SET_ERR_MSG(extack, "Invalid values in ancillary header");
+ 		goto out;
+ 	}
+-	if (nhm->nh_flags & ~NEXTHOP_VALID_USER_FLAGS) {
++	if (!direct && (nhm->nh_flags & ~NEXTHOP_VALID_USER_FLAGS)) {
+ 		NL_SET_ERR_MSG(extack, "Invalid nexthop flags in ancillary header");
+ 		goto out;
+ 	}
+@@ -2799,7 +2871,7 @@
+ 
+ 	cfg->nh_family = nhm->nh_family;
+ 	cfg->nh_protocol = nhm->nh_protocol;
+-	cfg->nh_flags = nhm->nh_flags;
++	cfg->nh_flags = direct ? 0 : nhm->nh_flags;
+ 
+ 	if (tb[NHA_ID])
+ 		cfg->nh_id = nla_get_u32(tb[NHA_ID]);
